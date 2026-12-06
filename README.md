@@ -1,82 +1,99 @@
-# NAV2 原生 DDP · R2R/RxR 扩量训练
+# NAV2 · 视觉 LoRA 与视觉关键帧 Memory v2
 
-用本项目原来的 PyTorch / DDP 训练入口，在 2026-11-28 发布的 R2R 和英语 RxR 训练集上，从 Qwen3.5-4B 的预训练权重初始化。输入为一张 RGB、导航指令和最近 16 个实际动作，输出为 31 × 37 的热图和每个格子的三步动作分布。基础权重和视觉模块冻结，训练 40 处语言注意力投影的 LoRA（rank 8、alpha 16）、输入投影和 NAV2 输出头。
+在原生 NAV2 上从 Qwen3.5-4B 基础权重开始训练。输入是单目 RGB、指令、最近 16 个已执行动作和同一路径的历史视觉记忆。模型预测热图及候选格上的三步动作。此分支是交接版本，原有训练入口见 [基线说明](BASELINE.md)。
 
-| | 旧 GH200 对照 | 本仓库 |
-|---|---:|---:|
-| 训练 episode | 15,502 | 30,752 |
-| 索引状态 | 3,932,724 | 9,076,146 |
-| 全局 batch | 32 | 32 |
-| 峰值学习率 | 6e-5 | 6e-5 |
-| 更新步数 | 122,897（历史权重） | 283,630（计划） |
+| 模块 | 更新方式 | 峰值 LR |
+|---|---|---:|
+| Qwen 语言注意力 | 沿用 40 个投影上的 LoRA，rank 8、α 16 | 6e-5 |
+| Qwen ViT | 每个视觉 Transformer block 的 attn.qkv、attn.proj、mlp.linear_fc1、mlp.linear_fc2，LoRA rank 16、α 16、dropout 0。原 ViT 权重、patch embedding 和 merger 冻结 | 2e-5 |
+| 输入投影、NAV2 网格解码器、双头、v2 Memory 压缩器和读取器 | 联合训练 | 6e-5 |
 
-默认四卡，每卡 8 条，每次反传后更新一次。AdamW 的 `betas=(0.9, 0.999)`、`weight_decay=0.01`、梯度裁剪 1.0，前 30 次更新 warmup，然后 cosine 衰减。数据准备沿用旧 NAV2 的五组均衡抽样，每 40 个抽样位置分配 3 个仅 FFF、9 个其他 F、12 个 L、12 个 R 和 4 个 STOP。全量数据都进入候选池，抽样预算等于数据量，同一状态可能重复抽到，部分状态可能未被抽到。最后一个全局批次有 18 条，按实际样本数和动作监督格数汇总损失。
+三个参数组均用 30 个优化器更新步线性升到峰值，再按整个数据预算做余弦衰减至峰值的 10%。AdamW β=(0.9,0.999)，weight decay 0.01，全局梯度裁剪 1，全局 batch 32。视觉 LR 和 rank 是本次待验证的实验设置。
 
-## 1. 安装环境
+## 数据如何连到 Memory
 
-需要 Linux、NVIDIA GPU 和 Python 3.12。下面以 A800、A100 或 H100 可用的 PyTorch cu124 为例。其他 GPU 请先安装支持该卡型的 PyTorch 构建。
+HF 的全量快照含 30,752 个训练 episode 和 9,076,146 条索引状态。准备程序遍历全部 12 份训练索引，以三步动作块的起点（step % 3 == 0）组成决策池，按池大小换算本次总步数。每 40 次均衡抽样中，纯 FFF、其他前进、左、右、STOP 分别占 3、9、12、12、4 个位置。池中各状态按固定种子抽取，允许重复。准确池大小和实际总步数写在 release-index.json。
+
+祖先键由源 archive、scene、episode、指令和当前动作前缀组成。只读当前分支的严格祖先，缺失的祖先跳过；分叉后的兄弟节点不进入历史。每两次决策写一帧，当前步预测后才写入；历史保留近期 16 帧和远期 16 帧。每帧经当前 ViT、2×2 池化和指令调制的压缩器生成 4 个 1024 维 token，由第二层网格解码器门控读取。训练沿用 20% 整段记忆丢弃，否则逐帧以 10% 概率丢弃。
+
+**原训练数据可直接复用。** 本地生成的 SQLite 保存祖先位置。训练时从 HF 快照的 TAR 读取历史 JPEG，每次用当前视觉 LoRA 重新编码，并对历史侧回传梯度。只有冻结的原始 Qwen 纯文本指令向量离线预计算。闭环评测按实际执行的轨迹建立记忆。
+
+## 1. 安装和下载
+
+需要 Linux、支持 BF16 的 NVIDIA GPU 和 CUDA PyTorch。以下是四张 A800 的环境示例。模型进程和模拟器进程使用两个独立的 Python 环境。
 
 ```bash
-git clone https://github.com/WaltzZ105/nav2-aligned-ddp.git
+git clone -b vit-lora-memory-v2 https://github.com/WaltzZ105/nav2-aligned-ddp.git
 cd nav2-aligned-ddp
-conda create -y -n nav2-ddp python=3.12
-conda activate nav2-ddp
+conda create -y -n nav2-memory python=3.12
+conda activate nav2-memory
 python -m pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124
 python -m pip install -r requirements.txt
-nvidia-smi
-python -c 'import torch; print(torch.__version__, torch.cuda.device_count(), torch.cuda.is_bf16_supported())'
+python memory_vit/test_memory_vit.py
 ```
 
-训练直接读取 TAR 中的 JPEG 和 NPZ。训练环境只需数据和基础模型。闭环 SR 测评需另外准备 Habitat 和 MP3D 场景。
-
-## 2. 下载数据和模型
-
-在 HF 数据集页面登录并同意条款后，下载权限会自动开通。训练机使用同一个 HF 账号的读取权限登录。完整数据约 330 GB，建议为数据、基础模型、检查点和临时文件至少预留 380 GB。数据盘、模型盘和输出盘可分别指定。 [HF 数据集](https://huggingface.co/datasets/WaltzZ105/nav2-r2r-rxr-aligned-20261128)
+先在 [HF 数据集页面](https://huggingface.co/datasets/WaltzZ105/nav2-r2r-rxr-aligned-20261128) 接受条款；已有完整快照可直接提供其本地路径。训练数据约 330 GB，还要为本地索引、模型和周期断点留空间。
 
 ```bash
+export DATA=/data/nav2-aligned
+export MODEL=/data/models/Qwen3.5-4B
+export WORK=/data/nav2-memory-index
+export RUN=/data/runs/nav2-vit-lora-memory
 hf auth login
-hf download WaltzZ105/nav2-r2r-rxr-aligned-20261128 \
-  --repo-type dataset --revision b4272d6b3bf188533d452aa044747376ee8dc425 \
-  --local-dir /data/nav2-aligned
-hf download Qwen/Qwen3.5-4B --local-dir /data/models/Qwen3.5-4B
+hf download WaltzZ105/nav2-r2r-rxr-aligned-20261128 --repo-type dataset \
+  --revision b4272d6b3bf188533d452aa044747376ee8dc425 --local-dir "$DATA"
+hf download Qwen/Qwen3.5-4B --local-dir "$MODEL"
 ```
 
-已有完整快照时，从下一节开始。目录要保留 `dataset_release.json`、`UPLOAD_COMPLETE.json`、`CHECKSUMS.jsonl.gz`、`indexes/` 和 `shards/`。数据按 HF 快照原样摆放，TAR 保持原文件。要逐一复核所有文件的 SHA-256，可对上面固定的 revision 执行下面的命令。它会读取约 330 GB。
+## 2. 准备一次
 
 ```bash
-bash launch.sh prepare --data-root /data/nav2-aligned --verify-only
+bash launch.sh prepare --data-root "$DATA" --verify-only
+python memory_vit/prepare_release.py --root "$DATA" --out "$WORK"
+CUDA_VISIBLE_DEVICES=0 python memory_vit/text_cache.py --work "$WORK" --model "$MODEL"
 ```
 
-## 3. 生成协议、短测、正式训练
+第一条命令逐文件核对 SHA-256。第二条为整个训练集建索引；如已有该版本生成的 release-index.json，直接执行第三条。索引中记录 DATA 的绝对路径。第三条只需一张 GPU，重复执行会校验文本缓存。保持同一个 WORK 和 MODEL 续训。
+
+## 3. 准备闭环评测并先短测
+
+需要 Habitat-Lab / Habitat-Sim 0.2.4、可用的 EGL 驱动、R2R-VLNCE v1-3-preprocessed 的 val_unseen.json.gz，以及有权使用的 MP3D 场景（glb 与 navmesh）。训练 HF 快照仅含观测和监督，这些模拟器资产需另行准备。[模拟器安装和场景目录示例](https://github.com/WaltzZ105/nav2/blob/main/docs/SIMULATOR.md) · [VLN-CE 官方数据说明](https://github.com/jacobkrantz/VLN-CE)
 
 ```bash
-bash launch.sh prepare \
-  --data-root /data/nav2-aligned \
-  --model-path /data/models/Qwen3.5-4B \
-  --work-dir "$PWD/work/aligned"
-
-export CUDA_VISIBLE_DEVICES=0,1,2,3
-export NPROC_PER_NODE=4
-protocol="$PWD/work/aligned/protocol.json"
-output="$PWD/runs/aligned-b32"
-
-bash launch.sh preflight --protocol "$protocol" --output "$output" --micro 8
-bash launch.sh train --protocol "$protocol" --output "$output" --micro 8
+export SIM_PY=/path/to/nav2-sim/bin/python
+export EPISODES=/data/datasets/R2R_VLNCE_v1-3_preprocessed/val_unseen/val_unseen.json.gz
+export SCENES=/data/scene_datasets
+# SCENES/mp3d/<scene>/<scene>.glb
+common=(--model "$MODEL" --work "$WORK" --sim-python "$SIM_PY" --episodes "$EPISODES" \
+        --scenes "$SCENES" --gpus 0 1 2 3 --micro 1)
+python memory_vit/run.py "${common[@]}" --out "${RUN}-smoke" --every 3 --limit 4 --until-step 3
 ```
 
-准备阶段校验索引、偏移表、分片大小与训练计数，生成固定随机种子的采样序列和训练协议。预检执行真实前向、反向、优化器更新，检查 LoRA 和双头梯度、最后的不足 32 条批次，以及恢复断点后的下一次更新。正式训练会重新初始化模型和优化器，短测权重保存在单独的预检目录。
+上面的短测会执行三个真实更新、写入断点、释放训练 GPU，再用同一断点进行四条固定 episode 的 Habitat 闭环。每卡 micro=1，四卡累计八次后更新，全局 batch 32。检查 smoke 目录中 train/train.jsonl 的 vision、language 梯度、history_frames 和 gate，以及 eval-000003/summary.json 中的 trace_verified。初始化时记忆门控为零，第一步压缩器梯度可以为零。四条 episode 只检查链路，无法用来判断策略效果。
 
-如果每卡 8 条显存不足，把两条命令中的 `--micro 8` 都改为 `--micro 4`，四卡自动累积 2 次，仍保持全局 batch 32。代码接受单节点 1、2、4、8 卡，以及使 `GPU 数 × 每卡 micro × 累积 = 32` 的组合。四卡 A800 是本次 GPU 验收使用的配置。
+## 4. 正式训练、恢复与 best
 
-## 4. 查看日志与续训
+在训练环境执行。上面的 shell 数组 common 和环境变量需在同一终端定义。
 
-- `checkpoints/train_log.jsonl` 记录热图损失、动作损失、学习率、全局样本数和吞吐。这个快照是 train-only，日志不含离线验证或闭环 SR。
-- `checkpoints/latest.pt` 是训练参数权重，供测评。每 500 步及最后一步保存，最后一步也会保存编号权重。
-- `checkpoints/resume_latest.pt` 包含模型、AdamW、已完成步数和各 rank 的随机状态。续训用原协议、原 GPU 数、原 micro 和原输出目录，重新执行同一条 `train` 命令。换输出目录或换协议可开始一轮新实验。
-- `checkpoints/COMPLETE.json` 写入完成步数和耗时。
+```bash
+python memory_vit/run.py "${common[@]}" --out "$RUN" --every 5000 --limit 128
+```
 
-## 5. 交付验收
+默认每 5,000 个优化器更新和最后一步保存完整可恢复断点，随后跑固定的 128 条 R2R-CE val_unseen。每次选择最多 3 个动作再观察，遇 STOP 终止，最多 220 个原子动作。SR、SPL 以 0–1 表示。评测范围取自版本化的 panel640.json。128 条为过程中选权重的小面板；最终可另跑 640 条，其中包含这 128 条。
 
-2026-11-29，核对了 12 份正式训练索引的 SHA-256、状态计数和原 NAV2 输入字段。四张 A800 使用 Torch 2.6.0+cu124 和 Transformers 5.20.2，在本版分片中抽取的 146 条真实状态上跑通了准备、预检和 5 次正式入口优化器更新。短测覆盖 R2R 和 RxR 各 73 条、最后一批 18 条、单独标签 TAR 读取，以及保存并恢复模型、AdamW、随机状态后继续更新。最终 `latest.pt` 和 `resume_latest.pt` 均已写出。试跑验证训练链路，正式 283,630 步训练由接手方运行。
+- train/train.jsonl 保留逐步损失、各组 LR、梯度裁剪前范数、历史帧数及门控。前 3 步、每 20 步和存档步另存各组裁剪后梯度。
+- train/step-XXXXXX/model.pt 包含视觉和语言 LoRA、Memory、双头和投影；配套 rank-*.pt 包含优化器分片及随机状态。使用原基础模型加载。
+- eval-XXXXXX/summary.json 保存 SR、SPL 等指标；同目录保存逐 episode 结果和逐决策动作、记忆帧龄。
+- best.json 总是指向当前最高 SR 对应的 model.pt。相同 SR 保留较早断点。各周期断点均保留，可独立复核。
+- 中断后在相同资源布局（卡数和 micro）、相同数据、同一 RUN 下重复正式命令。控制器自动恢复最后完整断点；若训练已存档而评测中断，会先补该次评测。未达存档点的更新从上一个存档重做。
 
-源码沿用公开 NAV2 仓库的模型、LoRA、损失和采样逻辑。该训练入口直接通过 PyTorch DDP 启动。闭环评测代码与模拟器部署步骤见原仓库。 [原 NAV2 仓库](https://github.com/WaltzZ105/nav2)
+单独用 best 跑完整 640 条：
+
+```bash
+BEST=$(python -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); print(p/json.loads((p/"best.json").read_text())["checkpoint"])' "$RUN")
+python memory_vit/evaluate.py --model "$MODEL" --joint "$BEST" --model-python "$(command -v python)" \
+  --sim-python "$SIM_PY" --episodes "$EPISODES" --scenes "$SCENES" --gpus 0 1 2 3 \
+  --limit 640 --hours 12 --out "$RUN/best-640"
+```
+
+本分支经过 CPU 端分支祖先检索、真实梯度回传、适配器恢复、训练与在线写入特征一致性以及 best-SR 选择测试。本次新增组合尚未在真实 Qwen3.5-4B + CUDA + Habitat 上完成端到端验收。第 3 节给出了接手机器的短测入口。
